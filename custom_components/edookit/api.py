@@ -26,6 +26,7 @@ Some schools also issue REST API credentials (HTTP Basic,
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator
 import contextlib
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
+import requests
 from yarl import URL
 
 from .parsers import is_login_page, parse_children, parse_dashboard_children
@@ -365,7 +367,24 @@ class EdookitClient:
         return EdookitAuthError(f"Plus4U rejected the {what} (HTTP {resp.status}){hint}")
 
     async def _login_plus4u(self, login_page: Response) -> None:
-        """Plus4U e-mail + password."""
+        """Use the portal's login binding when it supplies an authentication context."""
+        marker = re.search(r"window\.UU5\.Login_options\s*=\s*", login_page.text)
+        if marker:
+            try:
+                options, _ = json.JSONDecoder().raw_decode(login_page.text, marker.end())
+            except ValueError:
+                options = None
+            if isinstance(options, dict):
+                context = options.get("authenticationContext")
+                if (
+                    isinstance(context, dict)
+                    and context.get("applicationId") == "Edookit_Portal"
+                    and context.get("action") == "login"
+                    and "loginBinding" in context
+                ):
+                    await self._login_bound_portal(login_page.text, context["loginBinding"])
+                    return
+
         cfg = await self._discover_oidc(login_page)
         _LOGGER.debug("Plus4U OIDC: base=%s client=%s redirect=%s", cfg.base, cfg.client_id, cfg.redirect_uri)
         started = await self._start_oidc(cfg)
@@ -385,6 +404,103 @@ class EdookitClient:
         )
         if resp.status >= 400 or not resp.headers["Location"]:
             raise self._rejected(resp, "credentials")
+
+    async def _login_bound_portal(self, text: str, binding: object) -> None:
+        """Keep school cookies in aiohttp and isolate the Plus4U login transaction."""
+        issuer = _OIDC_BASE_RE.search(text)
+        cid = _CLIENT_ID_RE.search(text)
+        client_id = self._oidc_client_id or (cid.group(1) if cid else None)
+        callback = f"{self.base_url}/user/oidc-login-callback"
+        if not (issuer and client_id and callback in text):
+            raise EdookitAuthError("Unsupported school login page")
+        if not isinstance(binding, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", binding):
+            raise EdookitAuthError("Invalid school login context")
+        cfg = OidcConfig(issuer.group(), client_id, callback)
+        try:
+            target = await asyncio.to_thread(self._plus4u_authorize, cfg, binding)
+        except requests.exceptions.RequestException:
+            raise EdookitConnectionError("Plus4U connection failed") from None
+        # Never include the one-time callback URL in application errors.
+        try:
+            for _ in range(5):
+                if not target.startswith(self.base_url + "/"):
+                    raise EdookitAuthError("Unexpected school redirect")
+                response = await self._request("GET", target, allow_redirects=False)
+                if response.status == 200:
+                    return
+                if response.status not in (301, 302, 303, 307, 308) or not response.headers.get("Location"):
+                    break
+                target = urljoin(response.url, response.headers["Location"])
+        except EdookitConnectionError:
+            raise EdookitConnectionError("School callback unavailable") from None
+        raise EdookitAuthError("School callback failed")
+
+    def _plus4u_authorize(self, cfg: OidcConfig, binding: str) -> str:
+        """Run blocking I/O off the HA event loop. Never forward a password on redirects."""
+        if not _OIDC_BASE_RE.fullmatch(cfg.base) or urlparse(cfg.base).hostname != PLUS4U_HOST:
+            raise EdookitAuthError("Unexpected Plus4U issuer")
+        context = {
+            "r": secrets.token_urlsafe(16),
+            "appUri": "/user/login",
+            "authCtx": {"applicationId": "Edookit_Portal", "loginBinding": binding, "action": "login"},
+            "usePopup": False,
+        }
+        state = base64.urlsafe_b64encode(json.dumps(context, separators=(",", ":")).encode()).decode().rstrip("=")
+        params = {
+            "response_type": "code",
+            "client_id": cfg.client_id,
+            "redirect_uri": cfg.redirect_uri,
+            "scope": "openid edookit.net Edookit_Portal",
+            "state": state,
+            "nonce": secrets.token_urlsafe(16),
+            "language": "cs",
+            "acr_values": "low standard high veryHigh",
+        }
+        with requests.Session() as session:
+            session.trust_env = False
+
+            def next_url(response):
+                if not response.is_redirect:
+                    raise EdookitAuthError(f"Plus4U did not redirect (HTTP {response.status_code})")
+                return urljoin(response.url, response.headers["Location"])
+
+            def identity_get(url):
+                if urlparse(url).netloc != PLUS4U_HOST or urlparse(url).scheme != "https":
+                    raise EdookitAuthError("Unexpected Plus4U login host")
+                return session.get(url, allow_redirects=False, timeout=15)
+
+            login = next_url(identity_get(f"{cfg.base}/oidc/auth?{urlencode(params)}"))
+            query = parse_qs(urlparse(login).query)
+            if (
+                not urlparse(login).path.endswith("/login")
+                or query.get("clientId") != [cfg.client_id]
+                or len(query.get("state", [])) != 1
+            ):
+                raise EdookitAuthError("Unexpected Plus4U login response")
+            if identity_get(login).status_code != 200:
+                raise EdookitAuthError("Plus4U login page unavailable")
+            response = session.post(
+                f"{cfg.base}/authPassword/authenticate",
+                allow_redirects=False,
+                timeout=15,
+                json={
+                    "clientId": cfg.client_id,
+                    "state": query["state"][0],
+                    "rememberMe": True,
+                    "realmCode": PASSWORD_REALM,
+                    "username": self._username,
+                    "password": self._password,
+                },
+            )
+            for _ in range(5):
+                target = next_url(response)
+                if target.startswith(cfg.redirect_uri + "?"):
+                    result = parse_qs(urlparse(target).query)
+                    if result.get("state") != [state] or len(result.get("code", [])) != 1:
+                        raise EdookitAuthError("Invalid school callback")
+                    return target
+                response = identity_get(target)
+        raise EdookitAuthError("Plus4U did not return to school")
 
     async def _check_access_codes(self, cfg: OidcConfig) -> None:
         """Validate access codes with the documented token endpoint (clear errors, no session)."""
